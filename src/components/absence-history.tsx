@@ -4,8 +4,9 @@
 // - History of one student by Code Massar
 // - History of a class over a period
 // - Excel download of the current view
+// - Excel import of a previously exported history (staff only)
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useI18n } from "@/lib/i18n-context";
 import { useFetch, formatDateShort } from "@/lib/hooks";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -38,6 +39,8 @@ import {
   Users,
   CheckCircle2,
   FileSpreadsheet,
+  Upload,
+  AlertTriangle,
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { toast } from "sonner";
@@ -64,6 +67,23 @@ interface AbsenceRow {
     teacher?: { firstName: string; lastName: string } | null;
     classe?: { code: string } | null;
   };
+}
+
+/** Ligne d'aperçu de l'import d'historique (réponse de /api/absences/import) */
+interface HistoryPreviewRow {
+  date: string | null;
+  dateRaw: string;
+  classeCode: string;
+  subject: string;
+  teacherName: string;
+  studentName: string;
+  codeMassar: string;
+  status: "ABSENT" | "RETARD" | "";
+  justified: boolean | null;
+  oriented: boolean | null;
+  reason?: string;
+  studentFound: boolean;
+  classeResolved: boolean;
 }
 
 function buildQuery(params: Record<string, string | undefined>) {
@@ -120,6 +140,79 @@ export function AbsenceHistory() {
 
   function searchClasse() {
     setClasseApplied(classeId);
+  }
+
+  // ===== Import d'un historique exporté (surveillant / directeur) =====
+  const { data: meData } = useFetch<{ user: { role: string } | null }>("/api/auth/me");
+  const canImport =
+    meData?.user?.role === "SURVEILLANT" || meData?.user?.role === "DIRECTEUR";
+
+  const historyInputRef = useRef<HTMLInputElement | null>(null);
+  const [historyRows, setHistoryRows] = useState<HistoryPreviewRow[] | null>(null);
+  const [historySummary, setHistorySummary] = useState<{
+    studentsMatched: number;
+    studentsUnknown: number;
+    invalidDates: number;
+  } | null>(null);
+  const [historyUploading, setHistoryUploading] = useState(false);
+  const [historyCommitting, setHistoryCommitting] = useState(false);
+  const historyFileRef = useRef<File | null>(null);
+
+  async function previewHistoryFile(file: File) {
+    historyFileRef.current = file;
+    setHistoryUploading(true);
+    setHistoryRows(null);
+    setHistorySummary(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("mode", "preview");
+      const res = await fetch("/api/absences/import", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || t.error);
+        return;
+      }
+      setHistoryRows(data.rows);
+      setHistorySummary({
+        studentsMatched: data.studentsMatched,
+        studentsUnknown: data.studentsUnknown,
+        invalidDates: data.invalidDates,
+      });
+    } catch {
+      toast.error(t.error);
+    } finally {
+      setHistoryUploading(false);
+    }
+  }
+
+  async function commitHistoryImport() {
+    const file = historyFileRef.current;
+    if (!file) return;
+    setHistoryCommitting(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("mode", "commit");
+      const res = await fetch("/api/absences/import", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || t.error);
+        return;
+      }
+      const total = (data.absencesCreated ?? 0) + (data.retardsCreated ?? 0);
+      toast.success(
+        `${total} ${t.historyImportDone} · ${data.sessionsCreated} ${t.sessions.toLowerCase()}` +
+        (data.skippedUnknownStudent ? ` · ${data.skippedUnknownStudent} ${t.studentsUnknown.toLowerCase()}` : "")
+      );
+      setHistoryRows(null);
+      setHistorySummary(null);
+      historyFileRef.current = null;
+    } catch {
+      toast.error(t.error);
+    } finally {
+      setHistoryCommitting(false);
+    }
   }
 
   /** Export the given rows to an Excel file */
@@ -187,6 +280,12 @@ export function AbsenceHistory() {
             <Users className="h-4 w-4" />
             {t.byClasse}
           </TabsTrigger>
+          {canImport && (
+            <TabsTrigger value="import" className="gap-1.5">
+              <Upload className="h-4 w-4" />
+              {t.import}
+            </TabsTrigger>
+          )}
         </TabsList>
 
         {/* ===== Par élève (Code Massar) ===== */}
@@ -319,6 +418,141 @@ export function AbsenceHistory() {
             </CardContent>
           </Card>
         </TabsContent>
+
+        {/* ===== Import d'un historique exporté (surveillant / directeur) ===== */}
+        {canImport && (
+          <TabsContent value="import" className="space-y-4">
+            <Card>
+              <CardContent className="p-4 space-y-3">
+                <p className="text-sm text-muted-foreground">{t.importHistoryDesc}</p>
+                <input
+                  ref={historyInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) previewHistoryFile(f);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => historyInputRef.current?.click()}
+                  className="w-full rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground hover:bg-muted/40 transition"
+                >
+                  {historyUploading ? (
+                    <Loader2 className="h-6 w-6 mx-auto animate-spin" />
+                  ) : (
+                    <>
+                      <Upload className="h-6 w-6 mx-auto mb-2" />
+                      {t.dragDrop} — {t.orClick}
+                    </>
+                  )}
+                </button>
+                {historySummary && (
+                  <div className="flex flex-wrap gap-2">
+                    <Badge variant="default">
+                      {historySummary.studentsMatched} {t.studentsMatched}
+                    </Badge>
+                    {historySummary.studentsUnknown > 0 && (
+                      <Badge variant="destructive">
+                        <AlertTriangle className="h-3 w-3 me-1" />
+                        {historySummary.studentsUnknown} {t.studentsUnknown}
+                      </Badge>
+                    )}
+                    {historySummary.invalidDates > 0 && (
+                      <Badge variant="destructive">
+                        <AlertTriangle className="h-3 w-3 me-1" />
+                        {historySummary.invalidDates} {t.invalidDates}
+                      </Badge>
+                    )}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            {historyRows && historyRows.length > 0 && (
+              <Card>
+                <CardContent className="p-0">
+                  <div className="flex items-center justify-between gap-2 p-4">
+                    <div className="text-sm font-medium">
+                      {historyRows.length} {t.rowsFound}
+                    </div>
+                    <Button onClick={commitHistoryImport} disabled={historyCommitting}>
+                      {historyCommitting ? (
+                        <Loader2 className="h-4 w-4 me-2 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4 me-2" />
+                      )}
+                      {t.confirmImport}
+                    </Button>
+                  </div>
+                  <div className="overflow-x-auto max-h-[420px] overflow-y-auto border-t">
+                    <Table>
+                      <TableHeader className="sticky top-0 bg-card z-10">
+                        <TableRow>
+                          <TableHead>{t.date}</TableHead>
+                          <TableHead>{t.fullName}</TableHead>
+                          <TableHead>{t.codeMassar}</TableHead>
+                          <TableHead>{t.subject}</TableHead>
+                          <TableHead>{t.teacher}</TableHead>
+                          <TableHead>{t.status}</TableHead>
+                          <TableHead>{t.justified}</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {historyRows.map((r, i) => (
+                          <TableRow key={i} className={!r.studentFound ? "bg-destructive/5" : undefined}>
+                            <TableCell className="text-xs whitespace-nowrap">
+                              {r.date ?? (
+                                <span className="text-destructive inline-flex items-center gap-1">
+                                  <AlertTriangle className="h-3 w-3" /> {r.dateRaw}
+                                </span>
+                              )}
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap">
+                              {r.studentName || "—"}
+                              {!r.studentFound && (
+                                <Badge variant="destructive" className="ms-2 text-xs">
+                                  {t.unknownStudent}
+                                </Badge>
+                              )}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs">{r.codeMassar}</TableCell>
+                            <TableCell className="text-sm">{r.subject || "—"}</TableCell>
+                            <TableCell className="text-sm text-muted-foreground whitespace-nowrap">
+                              {r.teacherName || "—"}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={r.status === "ABSENT" ? "destructive" : "secondary"}>
+                                {r.status === "ABSENT" ? t.absent : r.status === "RETARD" ? t.late : r.status || "?"}
+                              </Badge>
+                              {r.oriented && (
+                                <Badge variant="outline" className="ms-1 text-amber-600">
+                                  {t.oriented}
+                                </Badge>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              {r.justified ? (
+                                <Badge variant="default" className="bg-emerald-600">
+                                  {t.justified}
+                                </Badge>
+                              ) : (
+                                <span className="text-muted-foreground text-xs">—</span>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </TabsContent>
+        )}
       </Tabs>
     </div>
   );

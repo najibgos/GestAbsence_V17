@@ -519,3 +519,188 @@ export function parseStudentExcel(buffer: ArrayBuffer): {
     totalRows: rows.length,
   };
 }
+
+// ============
+// Absence history import (page « Historique des Absences »)
+// ============
+
+/** Préfixes posés sur la matière par les imports précédents (round-trip stable). */
+const IMPORTED_SUBJECT_PREFIXES = ["Historique importé — ", "سجل مستورد — "];
+
+/**
+ * Parse a date coming from an absence history export back to ISO (yyyy-mm-dd).
+ * Supported formats:
+ *  - « 21 déc. 2026 » / « 21 décembre 2026 » (export fr-FR de l'app)
+ *  - « ٢١ ديسمبر 2026 » (export ar-MA, chiffres arabes indic), mois marocains ou MSA
+ *  - « 2026-12-21 » (ISO), « 21/12/2026 », « 21-12-2026 », « 21.12.2026 »
+ * Returns null when unparseable.
+ */
+export function parseExcelDate(s: unknown): string | null {
+  // Chiffres arabes indic → latins (٠١٢٣٤٥٦٧٨٩)
+  let t = String(s ?? "")
+    .trim()
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06f0-\u06f9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+  if (!t) return null;
+
+  // ISO / numérique
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return buildIso(m[1], m[2], m[3]);
+  m = t.match(/^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})$/);
+  if (m) return buildIso(m[3], m[2], m[1]); // jj/mm/aaaa
+
+  // « 21 déc. 2026 » / « 21 décembre 2026 » / « ٢١ ديسمبر ٢٠٢٦ »
+  m = t.match(/^(\d{1,2})\s*([^\d\s.][^\d\s]*?)\s*\.?\s*(\d{4})$/);
+  if (m) {
+    const month = MONTH_ALIASES[deaccent(m[2])];
+    if (month) return buildIso(m[3], String(month), m[1]);
+  }
+  return null;
+}
+
+function buildIso(y: string, mo: string, d: string): string | null {
+  const year = parseInt(y, 10), month = parseInt(mo, 10), day = parseInt(d, 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 2000 || year > 2100) return null;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+const MONTH_ALIASES: Record<string, number> = {
+  // FR abrégés (fr-FR toLocaleDateString month:"short")
+  janv: 1, fevr: 2, fev: 2, mars: 3, avr: 4, mai: 5, juin: 6, juil: 7, aout: 8, sept: 9, oct: 10, nov: 11, dec: 12,
+  // FR complets
+  janvier: 1, fevrier: 2, avril: 4, juillet: 7, septembre: 9, octobre: 10, novembre: 11, decembre: 12,
+  // AR — mois grégoriens marocains (ar-MA) et MSA
+  "يناير": 1, "كانون الثاني": 1, "فبراير": 2, "شباط": 2, "مارس": 3, "اذار": 3, "أذار": 3,
+  "أبريل": 4, "ابريل": 4, "نيسان": 4, "ماي": 5, "أيار": 5, "ايار": 5, "يونيو": 6, "يونيه": 6,
+  "حزيران": 6, "يوليوز": 7, "يوليو": 7, "تموز": 7, "غشت": 8, "أغسطس": 8, "اغسطس": 8, "آب": 8,
+  "شتنبر": 9, "سبتمبر": 9, "أيلول": 9, "ايلول": 9, "أكتوبر": 10, "اكتوبر": 10,
+  "تشرين الأول": 10, "تشرين الاول": 10,
+  "نوفمبر": 11, "تشرين الثاني": 11,
+  "دجنبر": 12, "ديسمبر": 12, "كانون الأول": 12, "كانون الاول": 12,
+  "اب": 8,
+};
+
+/** "Oui" / "نعم" / "yes" → true ; "Non" / "لا" → false ; sinon null. */
+function parseOuiNon(v: unknown): boolean | null {
+  const t = deaccent(String(v ?? "")).replace(/\.$/, "");
+  if (!t) return null;
+  if (/^(oui|yes|true|1|x|vrai)$/.test(t) || t.includes("نعم")) return true;
+  if (/^(non|no|false|0|-|—)$/.test(t) || t === "لا") return false;
+  return null;
+}
+
+/** "Absent" / "غائب" → "ABSENT" ; "Retard" / "متأخر" → "RETARD" ; sinon "". */
+function parseStatut(v: unknown): "ABSENT" | "RETARD" | "" {
+  const t = deaccent(String(v ?? ""));
+  if (!t) return "";
+  if (t.startsWith("absent") || t.includes("غائب") || t.includes("غياب")) return "ABSENT";
+  if (t.startsWith("retard") || t.includes("متأخر") || t.includes("تأخر")) return "RETARD";
+  return "";
+}
+
+export interface ParsedAbsenceRow {
+  /** Date ISO yyyy-mm-dd (null si illisible) */
+  date: string | null;
+  dateRaw: string;
+  classeCode: string;
+  groupeCode?: string;
+  /** Matière telle qu'écrite dans le fichier (préfixes d'import retirés) */
+  subject: string;
+  /** Enseignant « Nom Prénom » tel qu'écrit dans le fichier */
+  teacherName: string;
+  studentName: string;
+  codeMassar: string;
+  status: "ABSENT" | "RETARD" | "";
+  justified: boolean | null;
+  oriented: boolean | null;
+  reason?: string;
+}
+
+/**
+ * Parse an Excel/CSV file exported by the « Historique des Absences » page
+ * (historique_<classe>_<date>.xlsx). Expected columns (any order, FR or AR):
+ * Date, Classe, Groupe (optional), Matière, Enseignant, Élève, Code Massar,
+ * Statut, Justifiée, Orientée, Motif (all optional except Date/Code Massar/Statut).
+ */
+export function parseAbsenceHistoryExcel(buffer: ArrayBuffer): {
+  rows: ParsedAbsenceRow[];
+  detectedHeaders: string[];
+  totalRows: number;
+} {
+  const raw = readSheetRows(buffer);
+  if (raw.length === 0) return { rows: [], detectedHeaders: [], totalRows: 0 };
+
+  const spec: Record<string, ColSpec> = {
+    date: { keys: ["date", "التاريخ"] },
+    classe: { keys: ["classe", "القسم", "section"] },
+    groupe: { keys: ["groupe", "المجموعة"] },
+    matiere: { keys: ["matière", "matiere", "subject", "المادة"] },
+    enseignant: { keys: ["enseignant", "professeur", "prof", "الأستاذ", "الاستاذ"] },
+    eleve: { keys: ["élève", "eleve", "التلميذ", "التلميذة", "الطالب"] },
+    codeMassar: { keys: ["code massar", "massar", "الرمز المساري", "رمز مساري"] },
+    statut: { keys: ["statut", "status", "الحالة"] },
+    justifiee: { keys: ["justifiée", "justifiee", "justifie", "مبرر"] },
+    orientee: { keys: ["orientée", "orientee", "oriente", "موجه"] },
+    motif: { keys: ["motif", "reason", "السبب"] },
+  };
+
+  // Detection: row containing a Massar column + a date or statut column
+  let headerRowIdx = -1;
+  let colMap: Record<string, number> = {};
+  let detectedHeaders: string[] = [];
+  for (let i = 0; i < Math.min(raw.length, 20); i++) {
+    const headers = raw[i].map((h) => String(h || ""));
+    const map = detectColumns(headers, spec);
+    if ("codeMassar" in map && ("date" in map || "statut" in map)) {
+      headerRowIdx = i;
+      colMap = map;
+      detectedHeaders = headers;
+      break;
+    }
+  }
+  if (headerRowIdx === -1) {
+    return { rows: [], detectedHeaders: detectedHeaders, totalRows: 0 };
+  }
+
+  const get = (r: any[], field: string): string => {
+    const idx = colMap[field];
+    return idx === undefined ? "" : String(r[idx] ?? "").trim();
+  };
+
+  const rows: ParsedAbsenceRow[] = [];
+  for (let i = headerRowIdx + 1; i < raw.length; i++) {
+    const r = raw[i];
+    if (!r || r.every((c) => String(c ?? "").trim() === "")) continue;
+
+    const dateRaw = get(r, "date");
+    const codeMassar = get(r, "codeMassar");
+    const subjectRaw = get(r, "matiere");
+    // Retire les préfixes posés par un import précédent (round-trip stable)
+    const subject = IMPORTED_SUBJECT_PREFIXES.reduce(
+      (s, p) => (s.startsWith(p) ? s.slice(p.length) : s),
+      subjectRaw
+    );
+    const reasonRaw = get(r, "motif");
+    const status = parseStatut(get(r, "statut"));
+
+    // Ligne sans élève identifiable → ignorée
+    if (!codeMassar) continue;
+
+    rows.push({
+      date: parseExcelDate(dateRaw),
+      dateRaw,
+      classeCode: get(r, "classe"),
+      groupeCode: get(r, "groupe") || undefined,
+      subject,
+      teacherName: get(r, "enseignant"),
+      studentName: get(r, "eleve"),
+      codeMassar: codeMassar.toUpperCase(),
+      status,
+      justified: parseOuiNon(get(r, "justifiee")),
+      oriented: parseOuiNon(get(r, "orientee")),
+      ...(reasonRaw && reasonRaw !== "—" && reasonRaw !== "ـ" ? { reason: reasonRaw } : {}),
+    });
+  }
+
+  return { rows, detectedHeaders, totalRows: rows.length };
+}
